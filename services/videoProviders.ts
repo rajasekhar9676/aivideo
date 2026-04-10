@@ -94,6 +94,7 @@ function getKlingAuthHeaders(): HeadersInit {
 async function createWithKling(params: CreateVideoParams): Promise<{ videoId: string }> {
   const base = process.env.KLING_API_BASE_URL || "https://api-singapore.klingai.com";
   const authHeaders = getKlingAuthHeaders();
+  const klingMode = process.env.KLING_MODE;
   const defaultPath =
     params.generationType === "image-to-video"
       ? "/v1/videos/image2video"
@@ -118,7 +119,7 @@ async function createWithKling(params: CreateVideoParams): Promise<{ videoId: st
         image_url: params.imageUrl,
         duration: 5,
         aspect_ratio: "16:9",
-        mode: "standard",
+        ...(klingMode ? { mode: klingMode } : {}),
       }),
     });
   } catch (err: any) {
