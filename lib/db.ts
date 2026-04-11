@@ -40,7 +40,7 @@ export interface VideoDocument {
   _id?: string;
   prompt: string;
   videoId: string;
-  provider?: "kling" | "veo";
+  provider?: "kling" | "veo" | "heygen";
   model?: string;
   generationType?: "text-to-video" | "image-to-video";
   sourceImageUrl?: string;

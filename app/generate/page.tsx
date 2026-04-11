@@ -8,12 +8,14 @@ import Footer from "@/components/Footer";
 import { motion, AnimatePresence } from "framer-motion";
 
 const POLL_INTERVAL_MS = 5000;
-type Provider = "kling" | "veo";
+type Provider = "kling" | "veo" | "heygen";
 type GenerationType = "text-to-video" | "image-to-video";
 
+/** HeyGen: values map to API `orientation` (auto = omit). */
 const MODELS: Record<Provider, string[]> = {
   kling: ["kling-v1", "kling-v1.6"],
   veo: ["veo-2", "veo-3-fast"],
+  heygen: ["auto", "landscape", "portrait"],
 };
 
 async function parseApiJson(res: Response) {
@@ -151,6 +153,7 @@ function GenerateContent() {
                 >
                   <option value="kling">Kling</option>
                   <option value="veo">Google Veo</option>
+                  <option value="heygen">HeyGen (Video Agent)</option>
                 </select>
                 <select
                   value={generationType}
@@ -167,7 +170,11 @@ function GenerateContent() {
                 >
                   {MODELS[provider].map((m) => (
                     <option key={m} value={m}>
-                      {m}
+                      {provider === "heygen"
+                        ? m === "auto"
+                          ? "Auto orientation"
+                          : m.charAt(0).toUpperCase() + m.slice(1)
+                        : m}
                     </option>
                   ))}
                 </select>

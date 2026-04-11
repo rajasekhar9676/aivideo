@@ -1,6 +1,33 @@
-export type Provider = "kling" | "veo";
-export type GenerationType = "text-to-video" | "image-to-video";
 import crypto from "crypto";
+
+export type Provider = "kling" | "veo" | "heygen";
+export type GenerationType = "text-to-video" | "image-to-video";
+
+const HEYGEN_API_BASE = process.env.HEYGEN_API_BASE_URL || "https://api.heygen.com";
+
+function getHeyGenApiKey(): string {
+  const key = process.env.HEYGEN_API_KEY;
+  if (!key) {
+    throw new Error("HEYGEN_API_KEY is missing. Add it in .env (HeyGen dashboard → Settings → API).");
+  }
+  return key;
+}
+
+function getHeyGenHeaders(): HeadersInit {
+  return {
+    "x-api-key": getHeyGenApiKey(),
+    "Content-Type": "application/json",
+  };
+}
+
+function mapHeyGenSessionStatus(
+  s: string
+): "processing" | "completed" | "failed" {
+  const v = (s || "").toLowerCase();
+  if (v === "completed") return "completed";
+  if (v === "failed") return "failed";
+  return "processing";
+}
 
 interface CreateVideoParams {
   provider: Provider;
@@ -152,20 +179,60 @@ async function createWithKling(params: CreateVideoParams): Promise<{ videoId: st
   return { videoId: String(videoId) };
 }
 
+async function createWithHeyGen(params: CreateVideoParams): Promise<{ videoId: string }> {
+  const url = `${HEYGEN_API_BASE.replace(/\/$/, "")}/v3/video-agents`;
+  const orientation =
+    params.model === "landscape" || params.model === "portrait" ? params.model : undefined;
+
+  const body: Record<string, unknown> = {
+    prompt: params.prompt,
+    mode: "generate",
+    auto_proceed: true,
+    ...(orientation ? { orientation } : {}),
+    ...(params.imageUrl
+      ? {
+          files: [{ type: "url", url: params.imageUrl }],
+        }
+      : {}),
+  };
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: getHeyGenHeaders(),
+    body: JSON.stringify(body),
+  });
+
+  const payload = await parseResponseBody(res);
+  if (!res.ok) {
+    const msg =
+      payload?.error?.message ||
+      payload?.message ||
+      `HeyGen request failed (${res.status})`;
+    throw new Error(msg);
+  }
+
+  const data = payload.data ?? payload;
+  const sessionId = data.session_id;
+  const videoId = data.video_id;
+  if (!sessionId && !videoId) {
+    throw new Error("HeyGen response missing session_id and video_id");
+  }
+  return { videoId: String(videoId || sessionId) };
+}
+
 async function createWithVeo(params: CreateVideoParams): Promise<{ videoId: string }> {
-  const base = process.env.VEO_API_BASE_URL || "https://generativelanguage.googleapis.com/v1beta";
+  const base = (process.env.VEO_API_BASE_URL || "https://generativelanguage.googleapis.com/v1beta").replace(
+    /\/$/,
+    ""
+  );
   const apiKey = process.env.VEO_API_KEY;
   if (!apiKey) {
     throw new Error("VEO_API_KEY is missing");
   }
 
-  const defaultPath =
+  const path =
     params.generationType === "image-to-video" ? "/videos:imageToVideo" : "/videos:textToVideo";
-  const explicitUrl =
-    params.generationType === "image-to-video"
-      ? process.env.VEO_IMAGE_TO_VIDEO_ENDPOINT
-      : process.env.VEO_TEXT_TO_VIDEO_ENDPOINT;
-  const url = explicitUrl || `${base}${defaultPath}`;
+  const url = `${base}${path}`;
 
   const res = await fetch(url, {
     method: "POST",
@@ -183,11 +250,6 @@ async function createWithVeo(params: CreateVideoParams): Promise<{ videoId: stri
   });
 
   const data = await parseResponseBody(res);
-  if (res.status === 404) {
-    throw new Error(
-      `Veo endpoint not found (${url}). Set VEO_TEXT_TO_VIDEO_ENDPOINT / VEO_IMAGE_TO_VIDEO_ENDPOINT in .env.`
-    );
-  }
   if (!res.ok) {
     throw new Error(
       data?.error?.message || data?.error || `Veo request failed (${res.status}) at ${url}`
@@ -244,28 +306,96 @@ async function getKlingStatus(videoId: string): Promise<ProviderStatusResponse> 
   };
 }
 
+async function getHeyGenStatus(pollId: string): Promise<ProviderStatusResponse> {
+  const keyHeader = { "x-api-key": getHeyGenApiKey() };
+  const base = HEYGEN_API_BASE.replace(/\/$/, "");
+
+  const fetchVideo = async (id: string) => {
+    const res = await fetch(`${base}/v3/videos/${encodeURIComponent(id)}`, {
+      headers: keyHeader,
+    });
+    const payload = await parseResponseBody(res);
+    return { res, payload };
+  };
+
+  let { res, payload } = await fetchVideo(pollId);
+
+  if (res.status === 404) {
+    const sessRes = await fetch(`${base}/v3/video-agents/${encodeURIComponent(pollId)}`, {
+      headers: keyHeader,
+    });
+    const sessPayload = await parseResponseBody(sessRes);
+    if (!sessRes.ok) {
+      throw new Error(
+        sessPayload?.error?.message ||
+          sessPayload?.message ||
+          `HeyGen session lookup failed (${sessRes.status})`
+      );
+    }
+    const sess = sessPayload.data ?? sessPayload;
+    const mapped = mapHeyGenSessionStatus(sess.status);
+    if (mapped === "failed") {
+      return {
+        status: "failed",
+        error: "Video Agent session failed",
+        progress: sess.progress,
+      };
+    }
+    if (sess.video_id) {
+      ({ res, payload } = await fetchVideo(sess.video_id));
+    } else {
+      return {
+        status: "processing",
+        progress: sess.progress,
+      };
+    }
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      payload?.error?.message || payload?.message || `HeyGen video status failed (${res.status})`
+    );
+  }
+
+  const video = payload.data ?? payload;
+  const rawStatus = (video.status || "").toLowerCase();
+  if (rawStatus === "failed") {
+    return {
+      status: "failed",
+      error: video.failure_message || video.failure_code || "Generation failed",
+      progress: undefined,
+    };
+  }
+  if (rawStatus === "completed") {
+    return {
+      status: "completed",
+      video_url: video.video_url,
+      progress: 100,
+    };
+  }
+  return {
+    status: "processing",
+    progress: undefined,
+  };
+}
+
 async function getVeoStatus(videoId: string): Promise<ProviderStatusResponse> {
-  const base = process.env.VEO_API_BASE_URL || "https://generativelanguage.googleapis.com/v1beta";
+  const base = (process.env.VEO_API_BASE_URL || "https://generativelanguage.googleapis.com/v1beta").replace(
+    /\/$/,
+    ""
+  );
   const apiKey = process.env.VEO_API_KEY;
   if (!apiKey) {
     throw new Error("VEO_API_KEY is missing");
   }
 
-  const explicitStatusUrl = process.env.VEO_VIDEO_STATUS_ENDPOINT;
-  const url = explicitStatusUrl
-    ? `${explicitStatusUrl}${explicitStatusUrl.includes("?") ? "&" : "?"}id=${encodeURIComponent(videoId)}`
-    : `${base}/videos/${encodeURIComponent(videoId)}`;
+  const url = `${base}/videos/${encodeURIComponent(videoId)}`;
   const res = await fetch(url, {
     headers: {
       "x-goog-api-key": apiKey,
     },
   });
   const data = await parseResponseBody(res);
-  if (res.status === 404) {
-    throw new Error(
-      `Veo status endpoint not found (${url}). Set VEO_VIDEO_STATUS_ENDPOINT in .env.`
-    );
-  }
   if (!res.ok) {
     throw new Error(
       data?.error?.message || data?.error || `Veo status failed (${res.status}) at ${url}`
@@ -284,6 +414,9 @@ export async function createVideo(params: CreateVideoParams): Promise<{ videoId:
   if (params.provider === "kling") {
     return createWithKling(params);
   }
+  if (params.provider === "heygen") {
+    return createWithHeyGen(params);
+  }
   return createWithVeo(params);
 }
 
@@ -293,6 +426,9 @@ export async function getProviderVideoStatus(
 ): Promise<ProviderStatusResponse> {
   if (provider === "kling") {
     return getKlingStatus(videoId);
+  }
+  if (provider === "heygen") {
+    return getHeyGenStatus(videoId);
   }
   return getVeoStatus(videoId);
 }
